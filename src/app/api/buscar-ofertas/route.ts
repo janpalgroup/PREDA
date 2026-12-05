@@ -1,0 +1,187 @@
+import { NextRequest, NextResponse } from 'next/server'
+import { getSession } from '@/lib/auth'
+import { groqChat } from '@/lib/groq'
+import { supabaseAdmin } from '@/lib/supabase'
+import { clasificarLink, limpiarUrl, verificarLink, enParalelo } from '@/lib/ofertas'
+
+export const runtime = 'nodejs'
+export const maxDuration = 60
+
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
+
+async function searchJooble(cargo: string, ub: string, key: string, sector: string): Promise<any[]> {
+  const kws = sector === 'estatal' ? [cargo + ' convocatoria CAS', cargo + ' entidad publica'] : [cargo]
+  const all: any[] = []
+  for (const kw of kws) {
+    try {
+      const r = await fetch('https://jooble.org/api/' + key, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keywords: kw, location: ub, resultonpage: 25, page: 1 }), signal: AbortSignal.timeout(8000) })
+      if (!r.ok) continue
+      const d = await r.json()
+      ;(d.jobs || []).forEach((j: any) => all.push(j))
+    } catch {}
+    await sleep(80)
+  }
+  return all
+}
+
+type Consulta = { plat: string; q: string }
+const SITIOS_PRIVADO: [string, string][] = [['Computrabajo', 'site:pe.computrabajo.com/ofertas-de-trabajo'], ['Bumeran', 'site:bumeran.com.pe/empleos'], ['LinkedIn', 'site:linkedin.com/jobs/view'], ['Indeed', 'site:pe.indeed.com/viewjob'], ['Laborum', 'site:laborum.pe/empleos'], ['Aptitus', 'site:aptitus.com/ofertas-de-empleo'], ['Trabajando.pe', 'site:trabajando.pe/trabajo-empleo']]
+// Una consulta POR PORTAL (si se juntan con OR, Google reparte mal y un solo portal domina). Orden: portal primero, así todos quedan cubiertos aunque se acabe la cuota.
+function consultasGoogle(cargos: string[], city: string, sector: string): Consulta[] {
+  const out: Consulta[] = []
+  if (sector === 'estatal') {
+    for (const cargo of cargos) { const c = '"' + cargo + '"'
+      out.push({ plat: 'Estado (gob.pe)', q: c + ' ' + city + ' convocatoria CAS (site:gob.pe OR site:servir.gob.pe)' }, { plat: 'Estado (bases PDF)', q: c + ' proceso de seleccion bases (site:gob.pe) filetype:pdf' }) }
+    return out
+  }
+  for (const [plat, site] of SITIOS_PRIVADO) for (const cargo of cargos) out.push({ plat, q: '"' + cargo + '" ' + city + ' ' + site })
+  return out
+}
+
+async function searchGoogle(cs: Consulta[], gk: string, cx: string, errores: string[]): Promise<{ origen: Consulta; item: any }[]> {
+  const all: { origen: Consulta; item: any }[] = []
+  await enParalelo(cs, 4, async (c) => {
+    try {
+      const r = await fetch('https://www.googleapis.com/customsearch/v1?key=' + gk + '&cx=' + cx + '&q=' + encodeURIComponent(c.q) + '&num=10&dateRestrict=d60', { signal: AbortSignal.timeout(8000) })
+      const d = await r.json()
+      if (d.error) { const m = 'Google: ' + String(d.error.message || d.error.code).substring(0, 160); if (!errores.includes(m)) errores.push(m) }
+      ;(d.items || []).forEach((x: any) => all.push({ origen: c, item: x }))
+    } catch (e: any) { const m = 'Google: ' + e.message; if (!errores.includes(m)) errores.push(m) }
+  })
+  return all
+}
+
+function modalidadDe(txt: string): string {
+  if (/remoto|remote|home.?office|teletrabajo/i.test(txt)) return 'Remoto'
+  if (/h[íi]brido|hybrid|semipresencial/i.test(txt)) return 'Hibrido'
+  return 'Presencial'
+}
+
+function ofertaDeGoogle(item: any, cargo: string, sector: string, c: ReturnType<typeof clasificarLink>) {
+  const snip = String(item.snippet || '').replace(/\s+/g, ' ')
+  const t0 = String(item.title || cargo)
+  let empresa = ''
+  const m1 = t0.match(/ en (.+?)(?: - [A-Za-zÁÉÍÓÚáéíóúñ ,]+)?$/), m2 = t0.match(/^(.+?) busca personas para el cargo de (.+?)(?: en .*)?$/i)
+  let titulo = t0
+  if (m2) { empresa = m2[1]; titulo = m2[2] } else if (m1 && /computrabajo/i.test(c.plataforma)) empresa = m1[1]
+  titulo = titulo.replace(/^(Empleo de|Trabajos? de)\s*/i, '').replace(/\s*[-|·]\s*(LinkedIn|Bumeran|Computrabajo|Indeed(\.com)?|Aptitus|Laborum|Jobs?|Empleos?).*$/i, '').replace(/\s+-\s+(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)\s+\d{4}$/i, '').trim()
+  return { titulo, empresa, ubicacion: '', modalidad: modalidadDe(snip + t0), salario: 'No especificado', descripcion: snip.substring(0, 260), plataforma: c.plataforma, dias_publicado: null, link_postular: c.url, requisitos: [], sector, tipo: 'oferta_formal', fuente: 'google' }
+}
+
+function ofertaDeJooble(job: any, sector: string, c: ReturnType<typeof clasificarLink>) {
+  const txt = (job.snippet || '') + ' ' + (job.title || '')
+  return { titulo: String(job.title || '').replace(/<[^>]+>/g, '').trim(), empresa: job.company || '', ubicacion: job.location || '', modalidad: modalidadDe(txt), salario: job.salary || 'No especificado', descripcion: String(job.snippet || '').replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').trim().substring(0, 260), plataforma: 'Jooble', dias_publicado: null, link_postular: c.url, requisitos: [], sector, tipo: 'oferta_formal', fuente: 'jooble' }
+}
+
+export async function POST(req: NextRequest) {
+  const s = await getSession(); if (!s) return NextResponse.json({ error: 'No autenticado' }, { status: 401 })
+  const b = await req.json()
+  const cargos: string[] = (Array.isArray(b.cargos) && b.cargos.length ? b.cargos : [b.cargo]).map((x: any) => String(x || '').trim()).filter(Boolean).slice(0, 4)
+  const { pais, departamento, distrito, cvTexto, perfil } = b
+  const sector: string = b.sector || 'privado'
+  const verificar = b.verificar !== false
+  if (!cargos.length) return NextResponse.json({ error: 'Cargo requerido' }, { status: 400 })
+  if (!cvTexto) return NextResponse.json({ error: 'CV requerido' }, { status: 400 })
+  const t0 = Date.now()
+
+  let groqKey = (process.env.NEXT_PUBLIC_GROQ_API_KEY || '').replace(/^Bearer\s+/i, '').trim()
+  let joobleKey = process.env.JOOBLE_API_KEY || '', googleKey = process.env.GOOGLE_API_KEY || '', googleCse = process.env.GOOGLE_CSE_ID || ''
+  try {
+    const { data: cfg } = await supabaseAdmin().from('preda_config').select('clave,valor').in('clave', ['groq_api_key', 'jooble_api_key', 'google_api_key', 'google_cse_id'])
+    cfg?.forEach((c: any) => {
+      if (c.clave === 'groq_api_key' && !groqKey) groqKey = String(c.valor || '').replace(/^Bearer\s+/i, '').trim()
+      if (c.clave === 'jooble_api_key' && !joobleKey) joobleKey = c.valor
+      if (c.clave === 'google_api_key' && !googleKey) googleKey = c.valor
+      if (c.clave === 'google_cse_id' && !googleCse) googleCse = c.valor
+    })
+  } catch {}
+  if (!groqKey?.startsWith('gsk_')) return NextResponse.json({ error: 'Groq API Key no configurada' }, { status: 500 })
+
+  const ub = [distrito, departamento, pais].filter(Boolean).join(', ')
+  const city = String(departamento || distrito || 'Lima').trim()
+  const sectores = sector === 'ambos' ? ['privado', 'estatal'] : [sector]
+
+  // 1) Recoger candidatos de todas las fuentes y cargos (se informa qué fuente respondió y cuál falló)
+  const crudos: any[] = []; const errores: string[] = []; const fuentes: Record<string, number> = {}
+  const cuenta = (n: string, k: number) => { fuentes[n] = (fuentes[n] || 0) + k }
+  const tareas: Promise<void>[] = []
+  for (const sec of sectores) {
+    if (joobleKey) tareas.push((async () => { for (const cargo of cargos) { try { const js = await searchJooble(cargo, ub, joobleKey, sec); js.forEach(j => { if (j.link) crudos.push({ origen: 'jooble', sec, cargo, item: j, url: j.link }) }); cuenta('Jooble', js.length) } catch (e: any) { errores.push('Jooble: ' + e.message) } } })())
+    if (googleKey && googleCse) tareas.push((async () => { const cons = consultasGoogle(cargos, city, sec).slice(0, 24); const rs = await searchGoogle(cons, googleKey, googleCse, errores); rs.forEach(x => { if (x.item.link) { crudos.push({ origen: 'google', sec, cargo: (x.origen.q.match(/"([^"]+)"/) || [])[1] || x.origen.q, item: x.item, url: x.item.link }); cuenta('Google · ' + x.origen.plat, 1) } }) })())
+  }
+  await Promise.all(tareas)
+  if (!joobleKey && !(googleKey && googleCse)) {
+    return NextResponse.json({ ok: false, sin_api: true, mensaje: 'Para buscar ofertas REALES configura al menos una fuente en Administracion → Configuracion:\n1. GOOGLE CUSTOM SEARCH (API Key + ID de buscador): busca en Computrabajo, Bumeran, LinkedIn, Indeed, Aptitus, Laborum y portales del Estado.\n2. JOOBLE API (gratis): jooble.org/api/about' })
+  }
+
+  // 2) Solo se aceptan enlaces de UN aviso concreto
+  const vistos = new Set<string>(); const directas: any[] = []; let descartados = 0; const ejemplosDescartados: string[] = []
+  for (const r of crudos) {
+    const c = clasificarLink(r.url, r.sec)
+    if (!c.directo) { descartados++; if (ejemplosDescartados.length < 4) ejemplosDescartados.push(c.plataforma + ': ' + (c.motivo || '')); continue }
+    const key = limpiarUrl(c.url).toLowerCase()
+    if (vistos.has(key)) continue
+    vistos.add(key)
+    directas.push(r.origen === 'jooble' ? ofertaDeJooble(r.item, r.sec, c) : ofertaDeGoogle(r.item, r.cargo, r.sec, c))
+  }
+  // Variedad por plataforma: maximo 10 por portal, 48 en total
+  const cont: Record<string, number> = {}
+  const raw = directas.filter(o => { cont[o.plataforma] = (cont[o.plataforma] || 0) + 1; return cont[o.plataforma] <= 10 }).slice(0, 48)
+  if (raw.length === 0) {
+    return NextResponse.json({ ok: true, cargo: cargos.join(', '), cargos, ubicacion: ub, sector, total: 0, ofertas: [], plataformas: [], porPlataforma: {}, descartados, fuentes, errores_fuentes: errores, crudos: crudos.length, aviso: 'Se encontraron ' + crudos.length + ' resultados pero ninguno era el enlace de un aviso concreto (eran listados, buscadores o portadas), asi que se descartaron. Prueba con otro cargo o ampliando la ubicacion.' })
+  }
+
+  // 3) Verificar primero que el aviso exista y siga vigente; de paso se lee su descripción real para evaluar mejor el CV
+  let caidos = 0; let candidatas: any[] = raw
+  if (verificar) {
+    const tope = raw.slice(0, 30)
+    await enParalelo(tope, 8, async (o) => {
+      if (Date.now() - t0 > 28000) { o.estado_link = 'no_verificable'; o.detalle_link = 'No se alcanzo a verificar por tiempo'; return }
+      const v = await verificarLink(o.link_postular, 5500)
+      o.estado_link = v.estado; o.detalle_link = v.detalle || ''
+      if (v.estado === 'verificado') {
+        if (v.titulo) o.titulo = v.titulo
+        if (v.empresa) o.empresa = v.empresa
+        if (v.ubicacion) o.ubicacion = v.ubicacion
+        if (v.salario && o.salario === 'No especificado') o.salario = v.salario
+        if (v.descripcion) { o.descripcion = v.descripcion.substring(0, 400); o.descripcion_larga = v.descripcion }
+        if (v.valido_hasta) o.valido_hasta = v.valido_hasta
+        if (v.publicado) { o.publicado = v.publicado; const d = Math.floor((Date.now() - new Date(v.publicado).getTime()) / 86400000); if (!isNaN(d) && d >= 0) o.dias_publicado = d }
+      }
+    })
+    raw.slice(30).forEach(o => { o.estado_link = 'no_verificable'; o.detalle_link = 'Enlace directo al aviso (no se verifico por limite de tiempo)' })
+    candidatas = raw.filter(o => o.estado_link !== 'caido'); caidos = raw.length - candidatas.length
+  }
+
+  // 4) Compatibilidad con el CV (lotes en paralelo, usando la descripción completa cuando se pudo leer)
+  const cvR = String(cvTexto).substring(0, 2200)
+  const prefs = perfil ? 'PREFERENCIAS: ' + JSON.stringify(perfil).substring(0, 400) + '\n' : ''
+  const lotes: any[][] = []
+  for (let i = 0; i < candidatas.length; i += 8) lotes.push(candidatas.slice(i, i + 8))
+  const evals = await enParalelo(lotes, 3, async (lote) => {
+    const prompt = 'Evalua la compatibilidad del CV con cada oferta.\n\nCV:\n' + cvR + '\n' + prefs + '\nOFERTAS:\n' + lote.map((o: any, idx: number) => 'OFERTA ' + (idx + 1) + ': ' + o.titulo + ' en ' + (o.empresa || 'empresa') + '\n' + String(o.descripcion_larga || o.descripcion || '').substring(0, 700)).join('\n\n') +
+      '\n\nResponde SOLO un arreglo JSON: [{"oferta":1,"compatibilidad":0-100,"razon":"una frase concreta (que coincide y que falta)","recomendacion":"Postular | Mejorar CV primero | No recomendada"}]'
+    try {
+      const t = await groqChat([{ role: 'system', content: 'PREDA matching laboral. Responde SOLO JSON valido.' }, { role: 'user', content: prompt }], 1800, groqKey)
+      const a = t.indexOf('['), z = t.lastIndexOf(']')
+      return JSON.parse(a >= 0 && z > a ? t.slice(a, z + 1) : t) as any[]
+    } catch { return [] as any[] }
+  })
+  let resultados: any[] = []
+  lotes.forEach((lote, li) => lote.forEach((o: any, idx: number) => {
+    const ev = evals[li] || []
+    const e = ev.find((x: any) => Number(x.oferta) === idx + 1) || ev[idx] || {}
+    const { descripcion_larga, ...limpio } = o
+    resultados.push({ ...limpio, id: 'o_' + li + '_' + idx + '_' + Date.now(), compatibilidad: Math.max(0, Math.min(100, Number(e.compatibilidad) || 0)), razon: e.razon || '', recomendacion: e.recomendacion || '', checklist: false })
+  }))
+  resultados.sort((a, b2) => (b2.compatibilidad || 0) - (a.compatibilidad || 0))
+  const por: Record<string, any[]> = {}
+  resultados.forEach(o => { const p = o.plataforma || 'Otras'; (por[p] = por[p] || []).push(o) })
+  const metodo = joobleKey && googleKey && googleCse ? 'jooble_y_google' : joobleKey ? 'jooble_real' : 'google_real'
+  return NextResponse.json({
+    ok: true, cargo: cargos.join(', '), cargos, ubicacion: ub, metodo, sector, total: resultados.length,
+    verificadas: resultados.filter(o => o.estado_link === 'verificado').length,
+    ofertasAltas: resultados.filter(o => o.compatibilidad >= 90).length,
+    descartados, caidos, fuentes, errores_fuentes: errores, crudos: crudos.length, plataformas: Object.keys(por), porPlataforma: por, ofertas: resultados,
+  })
+}
