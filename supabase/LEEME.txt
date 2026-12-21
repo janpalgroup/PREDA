@@ -1,0 +1,6 @@
+BASE DE DATOS AUTOMATICA
+- Cada SQL nuevo va en supabase/migraciones/ con numero correlativo (002_..., 003_...).
+- Al subir a GitHub con SUBIR_A_GITHUB.bat, GitHub ejecuta en Supabase solo los que faltan y los anota en la tabla preda_migraciones.
+- Ver resultado: GitHub > pestana Actions > "Actualizar base de datos (Supabase)". Verde = listo. Rojo = error (no se aplico nada de ese archivo).
+- Todos los SQL son idempotentes: si se repiten no borran datos.
+- Respaldo manual: los archivos ejecutar_en_supabase_*.sql siguen sirviendo en el SQL Editor.
