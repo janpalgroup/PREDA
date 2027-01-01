@@ -1,0 +1,43 @@
+{
+ "name": "PREDA — Plataforma de Recursos Estratégicos y Desarrollo Analítico",
+ "short_name": "PREDA",
+ "start_url": "/",
+ "display": "standalone",
+ "background_color": "#060b18",
+ "theme_color": "#060b18",
+ "lang": "es",
+ "icons": [
+  {
+   "src": "/icon-192.png",
+   "sizes": "192x192",
+   "type": "image/png",
+   "purpose": "any"
+  },
+  {
+   "src": "/icon-512.png",
+   "sizes": "512x512",
+   "type": "image/png",
+   "purpose": "any"
+  },
+  {
+   "src": "/icon-maskable-512.png",
+   "sizes": "512x512",
+   "type": "image/png",
+   "purpose": "maskable"
+  }
+ ],
+ "shortcuts": [
+  {
+   "name": "Marcar asistencia",
+   "short_name": "Marcar",
+   "url": "/portal/mi/marcar",
+   "icons": [
+    {
+     "src": "/icon-192.png",
+     "sizes": "192x192"
+    }
+   ]
+  }
+ ],
+ "description": "Plataforma de Recursos Estratégicos y Desarrollo Analítico"
+}
